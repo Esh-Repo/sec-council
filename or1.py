@@ -8,7 +8,7 @@ with OpenRouter(api_key=os.getenv("OPENROUTER_API_KEY")) as client:
     response = client.responses.send(
         model="nvidia/nemotron-3.5-super-vl:free",
         input="hi",
-    )
+    ) 
 
     if response.status != "completed":
         message = response.error.message if response.error else f"Response ended as {response.status}"
