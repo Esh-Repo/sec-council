@@ -11,18 +11,19 @@ Providers:
 
 Responsibilities:
 - API configuration
-- Model configuration
-- Chat completion requests
-- JSON response support where available
+- Provider requests
+- JSON response parsing
+- Safe diagnostic errors
+- Token output limits
 - Timeout handling
-- Rate-limit handling
-- Automatic retries
-- Safe error handling
+- Controlled retries
 
 No log processing or security analysis happens here.
 """
 
+import json
 import os
+import re
 import time
 
 import httpx
@@ -40,10 +41,9 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-
 GROQ_MODEL = os.getenv(
     "GROQ_MODEL",
-    "openai/gpt-oss-120b"
+    "openai/gpt-oss-20b"
 )
 
 OPENROUTER_MODEL = os.getenv(
@@ -53,34 +53,31 @@ OPENROUTER_MODEL = os.getenv(
 
 GEMINI_MODEL = os.getenv(
     "GEMINI_MODEL",
-    "gemini-3.8-flash"
+    "gemini-2.5-flash-lite"
 )
 
-
-# API endpoints
-
-GROQ_URL = (
-    "https://api.groq.com/openai/v1/chat/completions"
-)
-
-OPENROUTER_URL = (
-    "https://openrouter.ai/api/v1/chat/completions"
-)
-
-GEMINI_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-)
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/"
 
 
-# Request settings
+# ============================================================
+# REQUEST SETTINGS
+# ============================================================
 
-REQUEST_TIMEOUT = 120
+REQUEST_TIMEOUT = int(os.getenv("AI_REQUEST_TIMEOUT", "45"))
 
-MAX_RETRIES = 3
+# Number of additional attempts after the first request.
+# Set AI_MAX_RETRIES=0 in .env for exactly one HTTP attempt.
+MAX_RETRIES = max(0, int(os.getenv("AI_MAX_RETRIES", "1")))
 
-DEFAULT_MAX_OUTPUT_TOKENS = 4000
+DEFAULT_MAX_OUTPUT_TOKENS = 1800
+DEFAULT_TEMPERATURE = 0.1
+MAX_ALLOWED_OUTPUT_TOKENS = 2500
+MAX_RETRY_DELAY = 5
 
-DEFAULT_TEMPERATURE = 0.2
+# Maximum size of diagnostic provider error text.
+MAX_ERROR_BODY_LENGTH = 4000
 
 
 # ============================================================
@@ -100,46 +97,126 @@ class APIRateLimitError(AIEngineError):
 
 
 class APIRequestError(AIEngineError):
-    """Provider request failed."""
+    """
+    Provider request or response error.
+
+    Diagnostic information is available through:
+    - provider
+    - status_code
+    - response_body
+    - raw_response
+    - details
+    """
+
+    def __init__(
+        self,
+        message,
+        provider=None,
+        status_code=None,
+        response_body=None,
+        raw_response=None,
+        details=None
+    ):
+        super().__init__(message)
+
+        self.provider = provider
+        self.status_code = status_code
+        self.response_body = response_body
+        self.raw_response = raw_response
+
+        self.details = details or {}
+
+        if provider:
+            self.details["provider"] = provider
+
+        if status_code is not None:
+            self.details["status_code"] = status_code
+
+        if response_body is not None:
+            self.details["response_body"] = response_body
+
+        if raw_response is not None:
+            self.details["raw_response"] = raw_response
 
 
 # ============================================================
-# PROVIDER CONFIGURATION
+# PROVIDERS
 # ============================================================
 
 PROVIDERS = {
-
     "groq": {
         "api_key": GROQ_API_KEY,
         "model": GROQ_MODEL,
         "url": GROQ_URL
     },
-
     "openrouter": {
         "api_key": OPENROUTER_API_KEY,
         "model": OPENROUTER_MODEL,
         "url": OPENROUTER_URL
     },
-
     "gemini": {
         "api_key": GEMINI_API_KEY,
         "model": GEMINI_MODEL,
         "url": GEMINI_URL
     }
-
 }
 
 
 # ============================================================
-# VALIDATE PROVIDER CONFIGURATION
+# SAFE DIAGNOSTIC TEXT
+# ============================================================
+
+def safe_diagnostic_text(value, max_length=MAX_ERROR_BODY_LENGTH):
+    """
+    Remove common credential patterns from diagnostic text.
+
+    This is a precaution, not a guarantee that arbitrary sensitive
+    information can always be detected.
+    """
+
+    if value is None:
+        return None
+
+    text = str(value)
+
+    patterns = [
+        (
+            r"(?i)(api[_-]?key|access[_-]?token|secret|password)"
+            r"(\s*[:=]\s*)[^\s,;\"']+",
+            r"\1\2[REDACTED]"
+        ),
+        (
+            r"(?i)(authorization\s*:\s*bearer\s+)[^\s]+",
+            r"\1[REDACTED]"
+        ),
+        (
+            r"\bsk-[A-Za-z0-9_-]{12,}\b",
+            "[REDACTED_KEY]"
+        ),
+    ]
+
+    for pattern, replacement in patterns:
+        text = re.sub(pattern, replacement, text)
+
+    if len(text) > max_length:
+        text = text[:max_length] + "...[TRUNCATED]"
+
+    return text
+
+
+# ============================================================
+# PROVIDER VALIDATION
 # ============================================================
 
 def validate_provider(provider):
+    """Validate provider name, API key and model."""
+
+    if not isinstance(provider, str):
+        raise APIConfigurationError("Provider must be a string.")
 
     provider = provider.lower().strip()
 
     if provider not in PROVIDERS:
-
         raise APIConfigurationError(
             f"Unsupported provider: {provider}"
         )
@@ -147,14 +224,11 @@ def validate_provider(provider):
     configuration = PROVIDERS[provider]
 
     if not configuration["api_key"]:
-
         raise APIConfigurationError(
-            f"Missing API key for {provider}. "
-            f"Check your .env configuration."
+            f"Missing API key for {provider}. Check your .env file."
         )
 
     if not configuration["model"]:
-
         raise APIConfigurationError(
             f"Missing model ID for {provider}."
         )
@@ -163,54 +237,39 @@ def validate_provider(provider):
 
 
 # ============================================================
-# NORMALISE MESSAGES
+# MESSAGE VALIDATION
 # ============================================================
 
 def normalize_messages(messages):
+    """Validate and normalise chat messages."""
 
     if isinstance(messages, str):
-
-        return [
-            {
-                "role": "user",
-                "content": messages
-            }
-        ]
+        messages = [{"role": "user", "content": messages}]
 
     if not isinstance(messages, list) or not messages:
-
         raise ValueError(
             "Messages must be a non-empty list or string."
         )
 
-    allowed_roles = {
-        "system",
-        "user",
-        "assistant"
-    }
-
+    allowed_roles = {"system", "user", "assistant"}
     normalized = []
 
     for message in messages:
 
         if not isinstance(message, dict):
-
             raise ValueError(
                 "Each message must be a dictionary."
             )
 
         role = message.get("role")
-
         content = message.get("content")
 
         if role not in allowed_roles:
-
             raise ValueError(
                 f"Invalid message role: {role}"
             )
 
         if not isinstance(content, str) or not content.strip():
-
             raise ValueError(
                 "Message content cannot be empty."
             )
@@ -224,147 +283,379 @@ def normalize_messages(messages):
 
 
 # ============================================================
+# OUTPUT TOKEN VALIDATION
+# ============================================================
+
+def validate_max_tokens(max_tokens):
+    """Prevent unexpectedly large model responses."""
+
+    try:
+        max_tokens = int(max_tokens)
+    except (TypeError, ValueError):
+        raise ValueError("max_tokens must be an integer.")
+
+    if max_tokens < 1:
+        raise ValueError("max_tokens must be greater than zero.")
+
+    if max_tokens > MAX_ALLOWED_OUTPUT_TOKENS:
+        raise ValueError(
+            f"Output token limit cannot exceed "
+            f"{MAX_ALLOWED_OUTPUT_TOKENS}."
+        )
+
+    return max_tokens
+
+
+# ============================================================
 # RETRY DELAY
 # ============================================================
 
 def get_retry_delay(response, attempt):
+    """Calculate a short retry delay."""
 
-    retry_after = response.headers.get(
-        "Retry-After"
-    )
+    retry_after = response.headers.get("Retry-After")
 
     if retry_after:
-
         try:
-            return min(float(retry_after), 60)
-
-        except ValueError:
+            return min(
+                max(float(retry_after), 0),
+                MAX_RETRY_DELAY
+            )
+        except (ValueError, TypeError):
             pass
 
-    return min(2 ** attempt, 30)
+    return min(2 ** attempt, MAX_RETRY_DELAY)
 
 
 # ============================================================
-# HTTP REQUEST WITH RETRIES
+# HTTP REQUEST
 # ============================================================
 
-def send_request(url, headers, payload):
+def send_request(url, headers, payload, provider=None):
+    """
+    Send an HTTP request with controlled retries.
+
+    Retries:
+    - HTTP 429
+    - HTTP 5xx
+    - Network errors
+    - Timeout errors
+
+    Does not retry permanent 4xx errors.
+    """
+
+    timeout = httpx.Timeout(
+        REQUEST_TIMEOUT,
+        connect=10.0
+    )
 
     last_error = None
 
-    with httpx.Client(
-        timeout=httpx.Timeout(REQUEST_TIMEOUT)
-    ) as client:
+    try:
+        with httpx.Client(timeout=timeout) as client:
 
-        for attempt in range(MAX_RETRIES + 1):
+            for attempt in range(MAX_RETRIES + 1):
 
-            try:
+                try:
+                    response = client.post(
+                        url,
+                        headers=headers,
+                        json=payload
+                    )
 
-                response = client.post(
-                    url,
-                    headers=headers,
-                    json=payload
-                )
+                    if response.is_success:
+                        try:
+                            return response.json()
 
-                # Successful response
-                if response.is_success:
+                        except ValueError as error:
+                            raise APIRequestError(
+                                "Provider returned invalid HTTP JSON.",
+                                provider=provider,
+                                status_code=response.status_code,
+                                response_body=safe_diagnostic_text(
+                                    response.text
+                                )
+                            ) from error
 
-                    try:
-                        return response.json()
+                    status = response.status_code
 
-                    except ValueError:
+                    error_body = safe_diagnostic_text(
+                        response.text
+                    )
+
+                    # Rate limit
+                    if status == 429:
+
+                        if attempt < MAX_RETRIES:
+                            time.sleep(
+                                get_retry_delay(response, attempt)
+                            )
+                            continue
+
+                        raise APIRateLimitError(
+                            f"{provider} rate limit exceeded "
+                            f"(HTTP 429).",
+                            provider=provider,
+                            status_code=status,
+                            response_body=error_body
+                        )
+
+                    # Temporary server errors
+                    if status in (500, 502, 503, 504):
+
+                        if attempt < MAX_RETRIES:
+                            time.sleep(
+                                get_retry_delay(response, attempt)
+                            )
+                            continue
 
                         raise APIRequestError(
-                            "Provider returned invalid JSON."
+                            f"{provider} server error "
+                            f"(HTTP {status}) after retries.",
+                            provider=provider,
+                            status_code=status,
+                            response_body=error_body
                         )
 
-                # Rate limit
-                if response.status_code == 429:
-
-                    if attempt < MAX_RETRIES:
-
-                        delay = get_retry_delay(
-                            response,
-                            attempt
+                    # Permanent request/configuration errors
+                    if 400 <= status < 500:
+                        raise APIRequestError(
+                            f"{provider} rejected the request "
+                            f"(HTTP {status}).",
+                            provider=provider,
+                            status_code=status,
+                            response_body=error_body
                         )
-
-                        time.sleep(delay)
-
-                        continue
-
-                    raise APIRateLimitError(
-                        "Provider rate limit exceeded. "
-                        "Try again later."
-                    )
-
-                # Temporary server errors
-                if response.status_code in (
-                    500,
-                    502,
-                    503,
-                    504
-                ):
-
-                    if attempt < MAX_RETRIES:
-
-                        time.sleep(
-                            get_retry_delay(
-                                response,
-                                attempt
-                            )
-                        )
-
-                        continue
-
-                # Permanent API errors
-                if response.status_code in (
-                    400,
-                    401,
-                    403,
-                    404,
-                    422
-                ):
 
                     raise APIRequestError(
-                        f"Provider rejected the request "
-                        f"(HTTP {response.status_code}). "
-                        "Check API key, model ID and request settings."
+                        f"{provider} request failed "
+                        f"(HTTP {status}).",
+                        provider=provider,
+                        status_code=status,
+                        response_body=error_body
                     )
 
-                raise APIRequestError(
-                    f"Provider request failed "
-                    f"(HTTP {response.status_code})."
-                )
+                except (
+                    APIRateLimitError,
+                    APIConfigurationError,
+                    APIRequestError
+                ):
+                    raise
 
-            except (
-                APIRateLimitError,
-                APIConfigurationError,
-                APIRequestError
-            ):
+                except (
+                    httpx.TimeoutException,
+                    httpx.NetworkError
+                ) as error:
 
-                raise
+                    last_error = error
 
-            except (
-                httpx.TimeoutException,
-                httpx.NetworkError
-            ) as error:
+                    if attempt < MAX_RETRIES:
+                        time.sleep(
+                            min(2 ** attempt, MAX_RETRY_DELAY)
+                        )
+                        continue
 
-                last_error = error
+                    break
 
-                if attempt < MAX_RETRIES:
+    except (
+        APIRateLimitError,
+        APIConfigurationError,
+        APIRequestError
+    ):
+        raise
 
-                    time.sleep(
-                        min(2 ** attempt, 30)
-                    )
-
-                    continue
-
-                break
+    except httpx.HTTPError as error:
+        last_error = error
 
     raise APIRequestError(
-        "Provider connection failed after retries. "
-        "Check network connectivity and provider status."
+        f"{provider or 'Provider'} connection failed. "
+        "Check your network connection and provider status.",
+        provider=provider,
+        details={
+            "connection_error": safe_diagnostic_text(last_error)
+        }
     ) from last_error
+
+
+# ============================================================
+# OPENAI-COMPATIBLE RESPONSE EXTRACTION
+# ============================================================
+
+def extract_chat_content(result, provider):
+    """Extract response text from Groq or OpenRouter."""
+
+    try:
+        content = result["choices"][0]["message"]["content"]
+
+        if isinstance(content, str) and content.strip():
+            return content
+
+        if isinstance(content, list):
+            text_parts = [
+                item.get("text", "")
+                for item in content
+                if isinstance(item, dict)
+                and isinstance(item.get("text"), str)
+            ]
+
+            combined = "".join(text_parts)
+
+            if combined.strip():
+                return combined
+
+    except (KeyError, IndexError, TypeError):
+        pass
+
+    raise APIRequestError(
+        f"{provider} returned an unexpected or empty response.",
+        provider=provider,
+        details={
+            "response_structure": safe_diagnostic_text(
+                json.dumps(result, default=str)
+            )
+        }
+    )
+
+
+# ============================================================
+# JSON RESPONSE PARSING
+# ============================================================
+
+def strip_markdown_fences(text):
+    """Remove Markdown JSON code fences."""
+
+    text = text.strip()
+
+    # Remove an opening fence such as ```json or ```
+    text = re.sub(
+        r"^\s*```(?:json|javascript|js)?\s*",
+        "",
+        text,
+        flags=re.IGNORECASE
+    )
+
+    # Remove a closing fence
+    text = re.sub(
+        r"\s*```\s*$",
+        "",
+        text
+    )
+
+    return text.strip()
+
+
+def extract_json_candidate(text):
+    """
+    Extract the first complete JSON object or array.
+
+    Handles explanatory text before or after JSON.
+    Respects quoted strings and escaped characters.
+    """
+
+    start_positions = [
+        position
+        for position in (
+            text.find("{"),
+            text.find("[")
+        )
+        if position >= 0
+    ]
+
+    if not start_positions:
+        return None
+
+    start = min(start_positions)
+    opening = text[start]
+
+    closing = "}" if opening == "{" else "]"
+
+    depth = 0
+    in_string = False
+    escaped = False
+
+    for index in range(start, len(text)):
+        char = text[index]
+
+        if in_string:
+
+            if escaped:
+                escaped = False
+
+            elif char == "\\":
+                escaped = True
+
+            elif char == '"':
+                in_string = False
+
+            continue
+
+        if char == '"':
+            in_string = True
+
+        elif char == opening:
+            depth += 1
+
+        elif char == closing:
+            depth -= 1
+
+            if depth == 0:
+                return text[start:index + 1]
+
+    return None
+
+
+def parse_json_response(raw_response, provider="unknown"):
+    """
+    Parse JSON returned by an AI model.
+
+    Handles:
+    1. Normal JSON
+    2. Markdown fenced JSON
+    3. JSON surrounded by explanatory text
+
+    On failure, the raw model response is preserved in
+    APIRequestError.raw_response and APIRequestError.details.
+    """
+
+    if not isinstance(raw_response, str) or not raw_response.strip():
+        raise APIRequestError(
+            f"{provider} returned an empty JSON response.",
+            provider=provider,
+            raw_response=raw_response
+        )
+
+    cleaned = strip_markdown_fences(raw_response)
+
+    # First attempt: entire response is JSON.
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+
+    # Second attempt: extract an object or array.
+    candidate = extract_json_candidate(cleaned)
+
+    if candidate:
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            pass
+
+    # Preserve the raw response for safe debugging.
+    safe_raw_response = safe_diagnostic_text(
+        raw_response,
+        max_length=20000
+    )
+
+    raise APIRequestError(
+        f"{provider} did not return valid JSON.",
+        provider=provider,
+        raw_response=safe_raw_response,
+        details={
+            "parsing_error": "No valid JSON object or array found.",
+            "raw_response": safe_raw_response
+        }
+    )
 
 
 # ============================================================
@@ -380,54 +671,36 @@ def call_groq(
 ):
 
     configuration = validate_provider("groq")
-
     model = model or configuration["model"]
 
     messages = normalize_messages(messages)
+    max_tokens = validate_max_tokens(max_tokens)
 
     payload = {
-
         "model": model,
-
         "messages": messages,
-
         "temperature": temperature,
-
         "max_completion_tokens": max_tokens
-
     }
 
     if json_mode:
-
         payload["response_format"] = {
             "type": "json_object"
         }
 
     headers = {
-
-        "Authorization": (
-            f"Bearer {configuration['api_key']}"
-        ),
-
+        "Authorization": f"Bearer {configuration['api_key']}",
         "Content-Type": "application/json"
-
     }
 
     result = send_request(
         configuration["url"],
         headers,
-        payload
+        payload,
+        provider="groq"
     )
 
-    try:
-
-        return result["choices"][0]["message"]["content"]
-
-    except (KeyError, IndexError, TypeError):
-
-        raise APIRequestError(
-            "Groq returned an unexpected response."
-        )
+    return extract_chat_content(result, "Groq")
 
 
 # ============================================================
@@ -443,56 +716,37 @@ def call_openrouter(
 ):
 
     configuration = validate_provider("openrouter")
-
     model = model or configuration["model"]
 
     messages = normalize_messages(messages)
+    max_tokens = validate_max_tokens(max_tokens)
 
     payload = {
-
         "model": model,
-
         "messages": messages,
-
         "temperature": temperature,
-
         "max_tokens": max_tokens
-
     }
 
-    # Nemotron 3 Ultra free does not support
-    # response_format JSON enforcement.
-    # Request JSON through the prompt instead.
+    # JSON is requested through the prompt.
+    # Provider-side JSON mode is not forced because support varies
+    # between OpenRouter models.
 
     headers = {
-
-        "Authorization": (
-            f"Bearer {configuration['api_key']}"
-        ),
-
+        "Authorization": f"Bearer {configuration['api_key']}",
         "Content-Type": "application/json",
-
         "HTTP-Referer": "http://localhost:8501",
-
         "X-OpenRouter-Title": "Security Assessment Tool"
-
     }
 
     result = send_request(
         configuration["url"],
         headers,
-        payload
+        payload,
+        provider="openrouter"
     )
 
-    try:
-
-        return result["choices"][0]["message"]["content"]
-
-    except (KeyError, IndexError, TypeError):
-
-        raise APIRequestError(
-            "OpenRouter returned an unexpected response."
-        )
+    return extract_chat_content(result, "OpenRouter")
 
 
 # ============================================================
@@ -508,21 +762,18 @@ def call_gemini(
 ):
 
     configuration = validate_provider("gemini")
-
     model = model or configuration["model"]
 
     messages = normalize_messages(messages)
+    max_tokens = validate_max_tokens(max_tokens)
 
     system_instruction = None
-
     contents = []
 
     for message in messages:
 
         if message["role"] == "system":
-
             system_instruction = message["content"]
-
             continue
 
         role = (
@@ -532,89 +783,95 @@ def call_gemini(
         )
 
         contents.append({
-
             "role": role,
-
-            "parts": [
-                {
-                    "text": message["content"]
-                }
-            ]
-
+            "parts": [{"text": message["content"]}]
         })
 
     if not contents:
-
         raise ValueError(
             "Gemini requires at least one user or assistant message."
         )
 
+    generation_config = {
+        "temperature": temperature,
+        "maxOutputTokens": max_tokens
+    }
+
+    if json_mode:
+        generation_config["responseMimeType"] = "application/json"
+
     payload = {
-
         "contents": contents,
-
-        "generationConfig": {
-
-            "temperature": temperature,
-
-            "maxOutputTokens": max_tokens
-
-        }
-
+        "generationConfig": generation_config
     }
 
     if system_instruction:
-
         payload["systemInstruction"] = {
-
-            "parts": [
-                {
-                    "text": system_instruction
-                }
-            ]
-
+            "parts": [{"text": system_instruction}]
         }
 
-    if json_mode:
-
-        payload["generationConfig"]["responseMimeType"] = (
-            "application/json"
-        )
-
-    url = (
-        f"{configuration['url']}"
-        f"{model}:generateContent"
-    )
+    url = f"{configuration['url']}{model}:generateContent"
 
     headers = {
-
         "x-goog-api-key": configuration["api_key"],
-
         "Content-Type": "application/json"
-
     }
 
     result = send_request(
         url,
         headers,
-        payload
+        payload,
+        provider="gemini"
     )
 
+    candidates = result.get("candidates", [])
+
+    if not candidates:
+        raise APIRequestError(
+            "Gemini returned no candidates. "
+            "The request may have been blocked or rejected.",
+            provider="gemini",
+            details={
+                "prompt_feedback": result.get("promptFeedback"),
+                "response_structure": safe_diagnostic_text(
+                    json.dumps(result, default=str)
+                )
+            }
+        )
+
     try:
+        parts = candidates[0]["content"]["parts"]
 
-        parts = result["candidates"][0]["content"]["parts"]
-
-        return "".join(
+        text_parts = [
             part["text"]
             for part in parts
-            if "text" in part
-        )
+            if isinstance(part, dict)
+            and isinstance(part.get("text"), str)
+        ]
 
-    except (KeyError, IndexError, TypeError):
+        content = "".join(text_parts)
 
+        if not content.strip():
+            raise APIRequestError(
+                "Gemini returned an empty response.",
+                provider="gemini",
+                details={
+                    "finish_reason": candidates[0].get("finishReason")
+                }
+            )
+
+        return content
+
+    except (KeyError, IndexError, TypeError) as error:
         raise APIRequestError(
-            "Gemini returned an unexpected or empty response."
-        )
+            "Gemini returned an unexpected response structure.",
+            provider="gemini",
+            details={
+                "response_structure": safe_diagnostic_text(
+                    json.dumps(result, default=str)
+                )
+            }
+        ) from error
 
 
 # ============================================================
@@ -629,108 +886,89 @@ def ask_model(
     max_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
     json_mode=False
 ):
+    """
+    Common interface used by analyzer.py.
+
+    Returns model response text.
+
+    Example:
+        raw_response = ask_model(
+            provider="groq",
+            messages=messages,
+            max_tokens=1200,
+            json_mode=True
+        )
+
+        result = parse_json_response(raw_response, "Groq")
+    """
+
+    if not isinstance(provider, str):
+        raise APIConfigurationError(
+            "Provider must be a string."
+        )
 
     provider = provider.lower().strip()
 
     if provider == "groq":
-
         return call_groq(
-            messages,
-            model,
-            temperature,
-            max_tokens,
-            json_mode
+            messages=messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=json_mode
         )
 
-    elif provider == "openrouter":
-
+    if provider == "openrouter":
         return call_openrouter(
-            messages,
-            model,
-            temperature,
-            max_tokens,
-            json_mode
+            messages=messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=json_mode
         )
 
-    elif provider == "gemini":
-
+    if provider == "gemini":
         return call_gemini(
-            messages,
-            model,
-            temperature,
-            max_tokens,
-            json_mode
+            messages=messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=json_mode
         )
 
-    else:
-
-        raise APIConfigurationError(
-            f"Unsupported AI provider: {provider}"
-        )
+    raise APIConfigurationError(
+        f"Unsupported AI provider: {provider}"
+    )
 
 
 # ============================================================
-# PROVIDER CONNECTION CHECK
+# PROVIDER CONFIGURATION CHECK
 # ============================================================
 
 def check_provider(provider):
+    """Check local configuration without making an API request."""
 
     try:
-
-        response = ask_model(
-
-            provider=provider,
-
-            messages=[
-                {
-                    "role": "user",
-                    "content": (
-                        "Reply with exactly: CONNECTION_OK"
-                    )
-                }
-            ],
-
-            temperature=0,
-
-            max_tokens=30
-
-        )
+        configuration = validate_provider(provider)
 
         return {
-
             "provider": provider,
-
-            "status": "connected",
-
-            "response": response.strip()
-
+            "status": "configured",
+            "model": configuration["model"]
         }
 
-    except Exception as error:
-
+    except AIEngineError as error:
         return {
-
             "provider": provider,
-
             "status": "failed",
-
             "error": str(error)
-
         }
 
-
-# ============================================================
-# CHECK ALL PROVIDERS
-# ============================================================
 
 def check_all_providers():
+    """Check all provider configurations without contacting APIs."""
 
-    results = {}
-
-    for provider in PROVIDERS:
-
-        results[provider] = check_provider(
-            provider
-        )
-
-    return results
+    return {
+        provider: check_provider(provider)
+        for provider in PROVIDERS
+    }
