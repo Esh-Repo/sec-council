@@ -404,13 +404,7 @@ def safe_diagnostic_text(value):
 
 
 def get_error_details(error):
-
     details = getattr(error, "details", None)
-
-    if isinstance(details, dict):
-        return details
-
-    details = getattr(error, "diagnostic_details", None)
 
     if isinstance(details, dict):
         return details
