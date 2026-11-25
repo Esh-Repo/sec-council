@@ -1,7 +1,7 @@
-
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import pandas as pd
 
@@ -96,6 +96,25 @@ def get_recommendations(assessment):
         )
         if isinstance(item, (str, dict))
     ]
+
+
+def generate_unique_report_filenames():
+    """
+    Generate unique report filenames using a UTC timestamp and
+    an 8-character random hex suffix.
+    """
+
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    unique_id = uuid4().hex[:8]
+    stamp_id = f"{timestamp}_{unique_id}"
+
+    return {
+        "timestamp": timestamp,
+        "unique_id": unique_id,
+        "markdown": f"security_assessment_{stamp_id}.md",
+        "json": f"security_assessment_{stamp_id}.json",
+        "csv": f"security_findings_{stamp_id}.csv"
+    }
 
 
 # ==================================================
@@ -612,7 +631,7 @@ def generate_json_report(report):
 # ==================================================
 
 def save_reports(report, output_dir="reports"):
-    """Save Markdown, JSON and CSV reports locally."""
+    """Save Markdown, JSON and CSV reports locally with unique filenames."""
 
     output_path = Path(output_dir)
 
@@ -621,21 +640,11 @@ def save_reports(report, output_dir="reports"):
         exist_ok=True
     )
 
-    timestamp = datetime.now(
-        timezone.utc
-    ).strftime("%Y%m%d_%H%M%S_%f")
+    filenames = generate_unique_report_filenames()
 
-    markdown_path = output_path / (
-        f"security_report_{timestamp}.md"
-    )
-
-    json_path = output_path / (
-        f"security_report_{timestamp}.json"
-    )
-
-    csv_path = output_path / (
-        f"security_findings_{timestamp}.csv"
-    )
+    markdown_path = output_path / filenames["markdown"]
+    json_path = output_path / filenames["json"]
+    csv_path = output_path / filenames["csv"]
 
     markdown_path.write_text(
         generate_markdown_report(report),

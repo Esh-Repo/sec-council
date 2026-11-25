@@ -1,4 +1,3 @@
-
 """
 ai_engine.py
 
@@ -16,7 +15,7 @@ Responsibilities:
 - Safe diagnostic errors
 - Token output limits
 - Timeout handling
-- Controlled retries
+- Controlled retries and OpenRouter :free fallback handling
 
 No log processing or security analysis happens here.
 """
@@ -43,38 +42,73 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 GROQ_MODEL = os.getenv(
     "GROQ_MODEL",
-    "openai/gpt-oss-20b"
+    "openai/gpt-oss-120b"
 )
 
 OPENROUTER_MODEL = os.getenv(
     "OPENROUTER_MODEL",
-    "nvidia/nemotron-3-ultra-550b-a55b:free"
+    "google/gemma-4-26b-a4b-it:free"
 )
 
 GEMINI_MODEL = os.getenv(
     "GEMINI_MODEL",
-    "gemini-2.5-flash-lite"
+    "gemini-3.1-flash-lite"
 )
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/"
 
-REQUEST_TIMEOUT = int(os.getenv("AI_REQUEST_TIMEOUT", "60"))
+REQUEST_TIMEOUT = int(os.getenv("AI_REQUEST_TIMEOUT", "45"))
 
-# Additional attempts after the first request.
+# Additional attempts after the first request per model call.
 MAX_RETRIES = max(
     0,
     int(os.getenv("AI_MAX_RETRIES", "1"))
 )
 
-DEFAULT_MAX_OUTPUT_TOKENS = 1800
+DEFAULT_MAX_OUTPUT_TOKENS = 1200
 DEFAULT_TEMPERATURE = 0.1
-MAX_ALLOWED_OUTPUT_TOKENS = 2500
-MAX_RETRY_DELAY = 5
+MAX_ALLOWED_OUTPUT_TOKENS = 3500
+MAX_RETRY_DELAY = 4
 
 MAX_ERROR_BODY_LENGTH = 4000
 MAX_RAW_RESPONSE_LENGTH = 12000
+
+DEFAULT_OPENROUTER_FALLBACKS = [
+    "nvidia/nemotron-3.5-lightning:free",
+    "nvidia/nemotron-3.5-super-vl:free"
+]
+
+
+def parse_fallback_models(raw_value, primary_model):
+    """Parse comma-separated fallback model IDs while preserving order."""
+
+    models = []
+    seen = set()
+
+    primary = str(primary_model or "").strip()
+    if primary:
+        seen.add(primary)
+
+    source_items = (
+        [item.strip() for item in str(raw_value).split(",")]
+        if str(raw_value or "").strip()
+        else DEFAULT_OPENROUTER_FALLBACKS
+    )
+
+    for candidate in source_items:
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            models.append(candidate)
+
+    return models
+
+
+OPENROUTER_FALLBACK_MODELS = parse_fallback_models(
+    os.getenv("OPENROUTER_FALLBACK_MODELS", ""),
+    OPENROUTER_MODEL
+)
 
 
 # ============================================================
@@ -87,10 +121,6 @@ class AIEngineError(Exception):
 
 class APIConfigurationError(AIEngineError):
     """Missing or invalid API configuration."""
-
-
-class APIRateLimitError(AIEngineError):
-    """Provider rate limit exceeded."""
 
 
 class APIRequestError(AIEngineError):
@@ -134,6 +164,10 @@ class APIRequestError(AIEngineError):
 
         if raw_response is not None:
             self.details["raw_response"] = raw_response
+
+
+class APIRateLimitError(APIRequestError):
+    """Provider rate limit exceeded."""
 
 
 class JSONResponseError(APIRequestError):
@@ -561,6 +595,30 @@ def extract_chat_content(result, provider):
             provider=provider
         )
 
+    # OpenRouter sometimes embeds an error object inside HTTP 200 payloads.
+    if isinstance(result.get("error"), dict):
+        err_obj = result["error"]
+        err_msg = safe_diagnostic_text(
+            err_obj.get("message", "Provider error in response body.")
+        )
+        err_code = err_obj.get("code")
+        if str(err_code) == "429":
+            raise APIRateLimitError(
+                f"{provider} rate limit error: {err_msg}",
+                provider=provider,
+                status_code=429,
+                response_body=safe_diagnostic_text(json.dumps(err_obj, default=str))
+            )
+        raise APIRequestError(
+            f"{provider} returned error payload: {err_msg}",
+            provider=provider,
+            details={
+                "provider_error": safe_diagnostic_text(
+                    json.dumps(err_obj, default=str)
+                )
+            }
+        )
+
     try:
 
         choices = result.get("choices", [])
@@ -593,7 +651,6 @@ def extract_chat_content(result, provider):
             if combined.strip():
                 return combined
 
-        # Some providers may return a refusal field.
         refusal = message.get("refusal")
 
         if isinstance(refusal, str) and refusal.strip():
@@ -720,7 +777,6 @@ def parse_json_response(
 
     cleaned = strip_markdown_fences(raw_response)
 
-    # First: complete response is valid JSON.
     try:
 
         result = json.loads(cleaned)
@@ -731,7 +787,6 @@ def parse_json_response(
     except json.JSONDecodeError:
         pass
 
-    # Second: JSON is embedded in explanatory text.
     candidate = extract_json_candidate(cleaned)
 
     if candidate:
@@ -799,7 +854,8 @@ def call_groq(
 
     headers = {
         "Authorization": f"Bearer {configuration['api_key']}",
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
+        "User-Agent": "Multi-Agent-Security-Assessment/1.0"
     }
 
     result = send_request(
@@ -816,8 +872,59 @@ def call_groq(
 
 
 # ============================================================
-# OPENROUTER REQUEST
+# OPENROUTER REQUEST (WITH :free FALLBACK RESILIENCE)
 # ============================================================
+
+def _send_openrouter_single_model(
+    configuration,
+    model_name,
+    messages,
+    temperature,
+    max_tokens,
+    json_mode
+):
+    payload = {
+        "model": model_name,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        # Ask reasoning-capable OpenRouter models to minimise/skip hidden
+        # reasoning tokens so final JSON is written to message.content.
+        "reasoning": {
+            "effort": "none",
+            "exclude": True
+        }
+    }
+
+    if json_mode and not model_name.endswith(":free"):
+        payload["response_format"] = {
+            "type": "json_object"
+        }
+
+    headers = {
+        "Authorization": f"Bearer {configuration['api_key']}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "http://localhost:8501",
+        "X-OpenRouter-Title": "Security Assessment Tool",
+        "User-Agent": "Multi-Agent-Security-Assessment/1.0"
+    }
+
+    result = send_request(
+        configuration["url"],
+        headers,
+        payload,
+        provider="openrouter"
+    )
+
+    content = extract_chat_content(
+        result,
+        "OpenRouter"
+    )
+
+    if json_mode:
+        parse_json_response(content, provider="openrouter")
+
+    return content
 
 def call_openrouter(
     messages,
@@ -829,42 +936,59 @@ def call_openrouter(
 
     configuration = validate_provider("openrouter")
 
-    model = model or configuration["model"]
+    primary_model = model or configuration["model"]
 
     messages = normalize_messages(messages)
     max_tokens = validate_max_tokens(max_tokens)
 
-    payload = {
-        "model": model,
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens
-    }
+    models_to_try = [primary_model]
+    if model is None:
+        models_to_try.extend(OPENROUTER_FALLBACK_MODELS)
 
-    # Request structured JSON when supported by the selected model.
-    if json_mode:
+    attempted_errors = []
 
-        payload["response_format"] = {
-            "type": "json_object"
+    for index, candidate_model in enumerate(models_to_try):
+        try:
+            return _send_openrouter_single_model(
+                configuration=configuration,
+                model_name=candidate_model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=json_mode
+            )
+        except Exception as error:
+            attempted_errors.append({
+                "model": candidate_model,
+                "error": safe_diagnostic_text(str(error)),
+                "details": getattr(error, "details", None)
+            })
+
+            has_more_models = index < len(models_to_try) - 1
+            is_transient_or_format_issue = isinstance(
+                error,
+                (APIRateLimitError, APIRequestError, JSONResponseError)
+            )
+
+            if has_more_models and is_transient_or_format_issue:
+                continue
+
+            if isinstance(error, APIRequestError):
+                error.details = dict(error.details or {})
+                error.details.setdefault("model_used", candidate_model)
+                if len(attempted_errors) > 1:
+                    error.details["fallback_attempts"] = attempted_errors
+            raise
+
+    last_attempt = attempted_errors[-1] if attempted_errors else {}
+    raise APIRequestError(
+        f"OpenRouter failed across models ({', '.join(models_to_try)}): "
+        f"{last_attempt.get('error', 'Unknown error')}",
+        provider="openrouter",
+        details={
+            "attempted_models": models_to_try,
+            "attempts": attempted_errors
         }
-
-    headers = {
-        "Authorization": f"Bearer {configuration['api_key']}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "http://localhost:8501",
-        "X-OpenRouter-Title": "Security Assessment Tool"
-    }
-
-    result = send_request(
-        configuration["url"],
-        headers,
-        payload,
-        provider="openrouter"
-    )
-
-    return extract_chat_content(
-        result,
-        "OpenRouter"
     )
 
 
@@ -952,7 +1076,8 @@ def call_gemini(
 
     headers = {
         "x-goog-api-key": configuration["api_key"],
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
+        "User-Agent": "Multi-Agent-Security-Assessment/1.0"
     }
 
     result = send_request(
@@ -1005,7 +1130,6 @@ def call_gemini(
                 }
             )
 
-        # MAX_TOKENS can mean the JSON output was truncated.
         if finish_reason == "MAX_TOKENS":
 
             raise APIRequestError(
@@ -1124,11 +1248,16 @@ def check_provider(provider):
 
         configuration = validate_provider(provider)
 
-        return {
+        info = {
             "provider": provider,
             "status": "configured",
             "model": configuration["model"]
         }
+
+        if provider == "openrouter" and OPENROUTER_FALLBACK_MODELS:
+            info["fallback_models"] = OPENROUTER_FALLBACK_MODELS
+
+        return info
 
     except AIEngineError as error:
 

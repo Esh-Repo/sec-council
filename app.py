@@ -1,4 +1,3 @@
-
 """
 app.py
 
@@ -9,9 +8,9 @@ Workflow:
 2. Sanitise and aggregate locally.
 3. Review sanitised data and token estimates.
 4. Explicitly approve external AI processing.
-5. Run Groq and OpenRouter independent analyses.
+5. Run Groq and OpenRouter independent analyses in parallel.
 6. Run Gemini chair assessment.
-7. Review and download reports.
+7. Review and download unique reports.
 """
 
 import time
@@ -29,7 +28,8 @@ from reporter import (
     generate_report,
     generate_markdown_report,
     generate_json_report,
-    generate_findings_csv
+    generate_findings_csv,
+    generate_unique_report_filenames
 )
 
 
@@ -47,7 +47,7 @@ st.title("🔐 Multi-Agent Security Assessment")
 
 st.caption(
     "Analyse Procmon and Wireshark telemetry using two "
-    "independent AI agents and a Gemini chair model."
+    "parallel independent AI agents and a Gemini chair model."
 )
 
 
@@ -60,6 +60,7 @@ DEFAULT_STATE = {
     "approved": False,
     "analysis_results": None,
     "report": None,
+    "report_filenames": None,
     "processing_error": None,
     "analysis_error": None,
     "processing_elapsed": None,
@@ -88,6 +89,7 @@ def clear_analysis_results():
     st.session_state.approved = False
     st.session_state.analysis_results = None
     st.session_state.report = None
+    st.session_state.report_filenames = None
     st.session_state.analysis_error = None
     st.session_state.analysis_elapsed = None
     st.session_state.provider_status = None
@@ -214,9 +216,15 @@ def show_provider_status(provider_status):
 
         if status.get("status") == "configured":
 
+            fallback_note = ""
+            fallbacks = status.get("fallback_models")
+            if isinstance(fallbacks, list) and fallbacks:
+                fallback_note = f" | Fallbacks: {', '.join(fallbacks)}"
+
             st.success(
                 f"{provider.title()}: Configured "
-                f"({status.get('model', 'Model not specified')})"
+                f"({status.get('model', 'Model not specified')}"
+                f"{fallback_note})"
             )
 
         else:
@@ -305,9 +313,9 @@ with st.sidebar:
     2. Sanitise and aggregate locally
     3. Review cleaned data
     4. Approve external AI processing
-    5. Run Groq and OpenRouter
+    5. Run Groq and OpenRouter in parallel
     6. Run Gemini chair assessment
-    7. Review and download reports
+    7. Review and download unique reports
     """)
 
     st.divider()
@@ -315,9 +323,9 @@ with st.sidebar:
     st.subheader("AI Request Plan")
 
     st.markdown("""
-    - Groq: 1 logical request
-    - OpenRouter: 1 logical request
-    - Gemini: 1 logical request
+    - Groq: 1 logical request (parallel)
+    - OpenRouter: 1 logical request (parallel)
+    - Gemini: 1 logical request (chair)
 
     **Maximum: 3 logical requests**
 
@@ -449,7 +457,6 @@ if st.button(
             "Starting local sanitisation and processing..."
         )
 
-        # All preprocessing happens locally.
         processed_data = process_logs(
             procmon_file,
             wireshark_file,
@@ -463,7 +470,6 @@ if st.button(
             "Performing final sensitive-data validation..."
         )
 
-        # Final validation before approval.
         procmon_valid = validate_sanitized(
             processed_data["procmon"]
         )
@@ -487,6 +493,8 @@ if st.button(
         st.session_state.analysis_results = None
 
         st.session_state.report = None
+
+        st.session_state.report_filenames = None
 
         st.session_state.processing_error = None
 
@@ -553,10 +561,6 @@ if processed_data is not None:
         "Pseudonymisation does not guarantee complete anonymity."
     )
 
-    # --------------------------------------------------------
-    # PROCESSING STATISTICS
-    # --------------------------------------------------------
-
     st.subheader("Processing Statistics")
 
     col1, col2, col3, col4 = st.columns(4)
@@ -588,10 +592,6 @@ if processed_data is not None:
             st.session_state.processing_elapsed
         )
     )
-
-    # --------------------------------------------------------
-    # AGGREGATION STATISTICS
-    # --------------------------------------------------------
 
     st.subheader("Procmon Aggregation")
 
@@ -653,10 +653,6 @@ if processed_data is not None:
     except (TypeError, ValueError):
         st.caption("Aggregation percentage unavailable.")
 
-    # --------------------------------------------------------
-    # TOKEN ESTIMATES
-    # --------------------------------------------------------
-
     st.subheader("Estimated Token Usage")
 
     token_col1, token_col2, token_col3 = st.columns(3)
@@ -688,10 +684,6 @@ if processed_data is not None:
         "against its application-level input budgets before sending."
     )
 
-    # --------------------------------------------------------
-    # SANITISED PROCMON PREVIEW
-    # --------------------------------------------------------
-
     st.subheader("Sanitised Procmon Data")
 
     procmon_df = processed_data["procmon"]
@@ -701,10 +693,6 @@ if processed_data is not None:
         use_container_width=True,
         height=300
     )
-
-    # --------------------------------------------------------
-    # SANITISED WIRESHARK PREVIEW
-    # --------------------------------------------------------
 
     st.subheader("Sanitised Wireshark Data")
 
@@ -720,10 +708,6 @@ if processed_data is not None:
         "Only the first 100 records of each dataset are displayed. "
         "The analyser uses the complete processed datasets."
     )
-
-    # --------------------------------------------------------
-    # FULL DATA REVIEW
-    # --------------------------------------------------------
 
     with st.expander("View complete sanitised datasets"):
 
@@ -783,6 +767,8 @@ if processed_data is not None:
         st.session_state.analysis_results = None
 
         st.session_state.report = None
+
+        st.session_state.report_filenames = None
 
         st.session_state.analysis_error = None
 
@@ -848,13 +834,12 @@ if processed_data is not None and st.session_state.approved:
     st.info("""
     **Analysis plan**
 
-    1. Groq performs one independent security analysis.
-    2. OpenRouter performs one independent security analysis.
-    3. Gemini compares the results and creates the final assessment.
+    1. Groq and OpenRouter run in parallel as independent security analysts.
+    2. Gemini compares the results and creates the final assessment.
 
     The analyser checks its prompt token budgets before making
-    external requests. Oversized inputs should be rejected rather
-    than silently truncated.
+    external requests and uses strict multi-indicator rules to
+    reduce false positives within free-tier limits.
     """)
 
     if st.button(
@@ -868,6 +853,8 @@ if processed_data is not None and st.session_state.approved:
         st.session_state.analysis_results = None
 
         st.session_state.report = None
+
+        st.session_state.report_filenames = None
 
         st.session_state.analysis_error = None
 
@@ -903,7 +890,7 @@ if processed_data is not None and st.session_state.approved:
             )
 
         request_text.caption(
-            "Logical model requests: 0 / 3"
+            "Logical model requests: 0 / 3 (Groq & OpenRouter run in parallel)"
         )
 
         try:
@@ -936,7 +923,7 @@ if processed_data is not None and st.session_state.approved:
             )
 
             status_text.info(
-                "Generating assessment reports..."
+                "Generating assessment reports and unique filenames..."
             )
 
             report = generate_report(
@@ -950,6 +937,7 @@ if processed_data is not None and st.session_state.approved:
                 )
 
             st.session_state.report = report
+            st.session_state.report_filenames = generate_unique_report_filenames()
 
             st.session_state.analysis_elapsed = (
                 time.perf_counter() - analysis_start
@@ -1049,7 +1037,7 @@ if analysis_results is not None:
     if not isinstance(agent_results, dict):
         agent_results = {}
 
-    st.subheader("Independent Agent Results")
+    st.subheader("Parallel Independent Agent Results")
 
     groq_result = agent_results.get("groq") or {}
 
@@ -1145,10 +1133,6 @@ if report is not None:
 
     st.header("7. Consolidated Security Assessment")
 
-    # --------------------------------------------------------
-    # OVERALL RISK
-    # --------------------------------------------------------
-
     col1, col2, col3 = st.columns(3)
 
     col1.metric(
@@ -1175,10 +1159,6 @@ if report is not None:
         ).title()
     )
 
-    # --------------------------------------------------------
-    # EXECUTIVE SUMMARY
-    # --------------------------------------------------------
-
     st.subheader("Executive Summary")
 
     st.write(
@@ -1187,10 +1167,6 @@ if report is not None:
             "No executive summary available."
         )
     )
-
-    # --------------------------------------------------------
-    # SEVERITY SUMMARY
-    # --------------------------------------------------------
 
     st.subheader("Finding Severity")
 
@@ -1215,10 +1191,6 @@ if report is not None:
         st.info(
             "No severity summary is available."
         )
-
-    # --------------------------------------------------------
-    # SECURITY FINDINGS
-    # --------------------------------------------------------
 
     st.subheader("Security Findings")
 
@@ -1335,10 +1307,6 @@ if report is not None:
             "No consolidated security findings were returned."
         )
 
-    # --------------------------------------------------------
-    # RECOMMENDATIONS
-    # --------------------------------------------------------
-
     st.subheader("Recommendations")
 
     recommendations = report.get(
@@ -1359,10 +1327,6 @@ if report is not None:
         st.info(
             "No recommendations available."
         )
-
-    # --------------------------------------------------------
-    # LIMITATIONS
-    # --------------------------------------------------------
 
     limitations = report.get(
         "limitations",
@@ -1390,6 +1354,16 @@ if report is not None:
 
     st.header("8. Download Assessment Reports")
 
+    st.caption(
+        "Each run generates unique report filenames. "
+        "Your browser controls where downloaded files are saved."
+    )
+
+    filenames = st.session_state.report_filenames
+    if not isinstance(filenames, dict):
+        filenames = generate_unique_report_filenames()
+        st.session_state.report_filenames = filenames
+
     try:
 
         markdown_report = generate_markdown_report(
@@ -1411,9 +1385,10 @@ if report is not None:
             st.download_button(
                 "Download Markdown",
                 data=markdown_report,
-                file_name="security_assessment.md",
+                file_name=filenames["markdown"],
                 mime="text/markdown",
-                use_container_width=True
+                use_container_width=True,
+                key=f"dl_md_{filenames['markdown']}"
             )
 
         with col2:
@@ -1421,9 +1396,10 @@ if report is not None:
             st.download_button(
                 "Download JSON",
                 data=json_report,
-                file_name="security_assessment.json",
+                file_name=filenames["json"],
                 mime="application/json",
-                use_container_width=True
+                use_container_width=True,
+                key=f"dl_json_{filenames['json']}"
             )
 
         with col3:
@@ -1431,9 +1407,10 @@ if report is not None:
             st.download_button(
                 "Download Findings CSV",
                 data=csv_report.to_csv(index=False),
-                file_name="security_findings.csv",
+                file_name=filenames["csv"],
                 mime="text/csv",
-                use_container_width=True
+                use_container_width=True,
+                key=f"dl_csv_{filenames['csv']}"
             )
 
     except Exception as error:
