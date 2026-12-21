@@ -1,0 +1,26 @@
+{
+    "investigation_id": "Investigation_20261207_085525",
+    "generated_at": "2026-12-07T08:56:07.814667",
+    "files": {
+        "capture.pml": {
+            "exists": true,
+            "size_bytes": 2669437,
+            "sha256": "2b3a1901add2f4db54c30d586c77477ce71695e1c8ac1775baab2b65781b5c0c"
+        },
+        "capture.pcapng": {
+            "exists": true,
+            "size_bytes": 256932,
+            "sha256": "36f9f474af530c1725e632605d28d4dc158a447aee7eab6e610c82237d2dbffe"
+        },
+        "procmon_clean.csv": {
+            "exists": true,
+            "size_bytes": 1780634,
+            "sha256": "b19620939462f1d7ffbda411d1f678dcdb4db159db50b98c8b5e6895f1961031"
+        },
+        "network_clean.csv": {
+            "exists": true,
+            "size_bytes": 48645,
+            "sha256": "0b091bc0ea6fb1fd90c80cbf8d11d3acca53f3f4f5bfa1318951a8227993d85c"
+        }
+    }
+}
